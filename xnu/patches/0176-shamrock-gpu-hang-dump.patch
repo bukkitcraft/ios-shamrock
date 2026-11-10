@@ -1,0 +1,44 @@
+diff --git c/iokit/Kernel/arm/SweetAdreno.cpp i/iokit/Kernel/arm/SweetAdreno.cpp
+index bb209a7..9fa1094 100644
+--- c/iokit/Kernel/arm/SweetAdreno.cpp
++++ i/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -739,6 +739,31 @@ fence_read(void)
+ 	return g_fence_mem[0];
+ }
+ 
++/*
++ * The CP has stopped reading the ring: what it is stuck on. Said once or twice, for finding the batch that
++ * hangs the GPU (registers as Linux's a4xx_dump / adreno_dump_info; the ring words around the read pointer).
++ */
++static void
++gpu_hang_dump(void)
++{
++	static int said;
++	if (said++ >= 2) {
++		return;
++	}
++	IOLog("SWEET A405 HANG: RBBM_STATUS %#x INT_0 %#x AHB_ERR %#x CP_STAT %#x ME_STATUS %#x HW_FAULT %#x PROTECT %#x\n",
++	    gpu_read(REG_A4XX_RBBM_STATUS), gpu_read(0x17d), gpu_read(0x18f), gpu_read(0x47f), gpu_read(0x1f7), gpu_read(0x4d8),
++	    gpu_read(0x4da));
++	IOLog("SWEET A405 HANG: IB1 %#x/%u IB2 %#x/%u CSQ_IB1 %#x CSQ_IB2 %#x rptr %u wptr %u fence mem %u sent %u\n",
++	    gpu_read(0x206), gpu_read(0x207), gpu_read(0x208), gpu_read(0x209), gpu_read(0x1fe), gpu_read(0x1ff),
++	    gpu_read(REG_A4XX_CP_RB_RPTR), g_ring_wptr, fence_read(), g_fence);
++	uint32_t rptr = gpu_read(REG_A4XX_CP_RB_RPTR);
++	for (int i = -4; i < 12; i += 4) {
++		uint32_t a = (rptr + RING_WORDS + (uint32_t)i) % RING_WORDS;
++		IOLog("SWEET A405 HANG: ring[%u] %08x %08x %08x %08x\n", a, g_ring[a], g_ring[(a + 1) % RING_WORDS],
++		    g_ring[(a + 2) % RING_WORDS], g_ring[(a + 3) % RING_WORDS]);
++	}
++}
++
+ /* Wait until n more words fit in the ring without overwriting what the CP has not read yet. */
+ static bool
+ ring_reserve(uint32_t n)
+@@ -759,6 +784,7 @@ uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uin
+ 	if (!g_ready || count == 0) return 0;
+ 	if (!ring_reserve(count * 4 + 16)) {
+ 		IOLog("SWEET A405: ring full (rptr %u wptr %u): GPU not consuming\n", gpu_read(REG_A4XX_CP_RB_RPTR), g_ring_wptr);
++		gpu_hang_dump();
+ 		return 0;
+ 	}
+ 	for (uint32_t i = 0; i < count; i++) {
