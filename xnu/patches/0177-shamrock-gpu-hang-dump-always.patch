@@ -1,0 +1,20 @@
+diff --git c/iokit/Kernel/arm/SweetAdreno.cpp i/iokit/Kernel/arm/SweetAdreno.cpp
+index 9fa1094..cb4b648 100644
+--- c/iokit/Kernel/arm/SweetAdreno.cpp
++++ i/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -742,14 +742,11 @@ fence_read(void)
+ /*
+  * The CP has stopped reading the ring: what it is stuck on. Said once or twice, for finding the batch that
+  * hangs the GPU (registers as Linux's a4xx_dump / adreno_dump_info; the ring words around the read pointer).
++ * Every time (a ring-full line comes every ~6 s while hung): the log keeps only the newest 96 KB.
+  */
+ static void
+ gpu_hang_dump(void)
+ {
+-	static int said;
+-	if (said++ >= 2) {
+-		return;
+-	}
+ 	IOLog("SWEET A405 HANG: RBBM_STATUS %#x INT_0 %#x AHB_ERR %#x CP_STAT %#x ME_STATUS %#x HW_FAULT %#x PROTECT %#x\n",
+ 	    gpu_read(REG_A4XX_RBBM_STATUS), gpu_read(0x17d), gpu_read(0x18f), gpu_read(0x47f), gpu_read(0x1f7), gpu_read(0x4d8),
+ 	    gpu_read(0x4da));
