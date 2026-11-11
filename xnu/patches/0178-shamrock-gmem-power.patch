@@ -1,0 +1,56 @@
+diff --git c/iokit/Kernel/arm/SweetAdreno.cpp i/iokit/Kernel/arm/SweetAdreno.cpp
+index cb4b648..b63a977 100644
+--- c/iokit/Kernel/arm/SweetAdreno.cpp
++++ i/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -60,6 +60,7 @@ void proc_selfname(char *buf, int size);
+ #define pm4_pkt3(op, cnt)  (CP_TYPE3_PKT | (((cnt) - 1) << 16) | (((op) & 0xff) << 8))
+ 
+ static volatile uint32_t *g_gcc;
++static volatile uint32_t *g_gcc_gmem_hw;      /* GCC + 0x7e000: the page of GMEM_HW_DYNAMIC (0x7e004) */
+ static volatile uint32_t *g_gpu;
+ static volatile uint32_t *g_ring;
+ static uint64_t g_ring_phys;
+@@ -228,6 +229,22 @@ static bool power_on_oxili(void)
+ 	val |= (0x2u << 20) | (0x8u << 16) | (0x2u << 12);
+ 	gcc_write(OXILI_GX_GDSCR, val);
+ 
++	/*
++	 * GMEM, as Linux's gcc_msm8952_probe(): the GMEM clock's sleep and wakeup cycles to 0 and "GMEM HW
++	 * Dynamic" off ("without this write, GMEM can't get enabled", 0x7e004 = 1); and, once the domain is
++	 * up, its memories forced on (gdsc_force_mem_on() for oxili_gx_gdsc, cxcs 0x59000 and 0x59024:
++	 * RETAIN_MEM bit 14, RETAIN_PERIPH bit 13). Without them half of the 256 KB behaved as absent
++	 * (Mesa's tiles sized for 256 KB came out wrong; 128 KB was right). Boot-arg sweetgmem=0: as before.
++	 */
++	uint32_t gmem_fix = 1;
++	PE_parse_boot_argn("sweetgmem", &gmem_fix, sizeof(gmem_fix));
++	if (gmem_fix) {
++		gcc_write(GCC_OXILI_GMEM, gcc_read(GCC_OXILI_GMEM) & ~0xff0u);
++		if (g_gcc_gmem_hw) {
++			g_gcc_gmem_hw[1] = 1;           /* 0x7e004 */
++		}
++	}
++
+ 	/*
+ 	 * 5. Power ON GDSC power domain by de-asserting SW_COLLAPSE (bit 0):
+ 	 */
+@@ -247,6 +264,12 @@ static bool power_on_oxili(void)
+ 		return false;
+ 	}
+ 	delay(50);
++	if (gmem_fix) {
++		gcc_write(0x59000, gcc_read(0x59000) | (3u << 13));
++		gcc_write(GCC_OXILI_GMEM, gcc_read(GCC_OXILI_GMEM) | (3u << 13));
++		IOLog("SWEET A405: GMEM memories forced on (0x59000 %#x, 0x59024 %#x, 0x7e004 %#x)\n", gcc_read(0x59000),
++		    gcc_read(GCC_OXILI_GMEM), g_gcc_gmem_hw ? g_gcc_gmem_hw[1] : 0u);
++	}
+ 
+ 	/*
+ 	 * 6. Enable all 6 clock branches inside the power domain and bus interfaces:
+@@ -917,6 +940,7 @@ SweetAdreno::start(IOService *provider)
+ 	IOLog("SWEET A405: initializing Qualcomm Adreno 405...\n");
+ 
+ 	g_gcc = (volatile uint32_t *)ml_io_map(SHAMROCK_GCC_PA, 0x60000);
++	g_gcc_gmem_hw = (volatile uint32_t *)ml_io_map(SHAMROCK_GCC_PA + 0x7e000, 0x1000);       /* (inside the GCC's 0x80000) */
+ 	g_gpu = (volatile uint32_t *)ml_io_map(SHAMROCK_GPU_PA, 0x10000);
+ 
+ 	if (!g_gcc || !g_gpu) {
