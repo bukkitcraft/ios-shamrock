@@ -1,0 +1,177 @@
+diff --git i/bsd/kern/kern_exec.c w/bsd/kern/kern_exec.c
+index ffe31a5..429babc 100644
+--- i/bsd/kern/kern_exec.c
++++ w/bsd/kern/kern_exec.c
+@@ -302,6 +302,140 @@ void task_importance_update_owner_info(task_t);
+ 
+ extern struct savearea *get_user_regs(thread_t);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * shamrock: what runs in the background? Every 5 s (called from the framebuffer's status tick)
++ * "SWEET TOP" lists the busiest processes by CPU time in the window and how many execs / what
++ * share of the 4 CPUs they took; "sweetnoexec=a,b" makes exec of those names fail (EPERM) so
++ * the churn (widget extensions that time out and crash, respawn loops) can be switched off and
++ * the frame rate measured with and without it.
++ */
++#define SWEET_TOP_MAX 192
++struct sweet_top_ent { int pid; char name[20]; uint64_t prev_ns, delta_ns; uint32_t execs; bool alive; };
++static struct sweet_top_ent sweet_top[SWEET_TOP_MAX];
++static char sweet_noexec[160];
++static int sweet_noexec_init;
++static uint32_t sweet_exec_total, sweet_exec_denied;
++
++static struct sweet_top_ent *
++sweet_top_find(int pid, const char *name, bool create)
++{
++	struct sweet_top_ent *free_ent = NULL;
++	for (int i = 0; i < SWEET_TOP_MAX; i++) {
++		if (sweet_top[i].pid == pid && sweet_top[i].pid != 0) {
++			return &sweet_top[i];
++		}
++		if (free_ent == NULL && sweet_top[i].pid == 0) {
++			free_ent = &sweet_top[i];
++		}
++	}
++	if (create && free_ent != NULL) {
++		free_ent->pid = pid;
++		free_ent->prev_ns = 0;
++		free_ent->execs = 0;
++		strlcpy(free_ent->name, name, sizeof(free_ent->name));
++		return free_ent;
++	}
++	return NULL;
++}
++
++/* returns true when this exec must fail */
++static bool
++sweet_exec_note(proc_t p)
++{
++	if (!sweet_noexec_init) {
++		sweet_noexec_init = 1;
++		PE_parse_boot_argn("sweetnoexec", sweet_noexec, sizeof(sweet_noexec));
++	}
++	sweet_exec_total++;
++	struct sweet_top_ent *e = sweet_top_find(proc_getpid(p), p->p_name, true);
++	if (e != NULL) {
++		strlcpy(e->name, p->p_name, sizeof(e->name));
++		e->execs++;
++	}
++	size_t n = strlen(p->p_name);
++	if (n == 0 || sweet_noexec[0] == 0) {
++		return false;
++	}
++	for (const char *s = sweet_noexec; *s;) {
++		const char *c = strchr(s, ',');
++		size_t len = c ? (size_t)(c - s) : strlen(s);
++		if (len == n && strncmp(s, p->p_name, n) == 0) {
++			sweet_exec_denied++;
++			printf("exec %s DENIED (sweetnoexec)\n", p->p_name);
++			return true;
++		}
++		s += len + (c ? 1 : 0);
++	}
++	return false;
++}
++
++static int
++sweet_top_cb(proc_t p, void *arg)
++{
++	uint64_t *sum = (uint64_t *)arg;
++	task_t t = proc_task(p);
++	if (t == TASK_NULL || t == kernel_task) {
++		return PROC_RETURNED;
++	}
++	task_absolutetime_info_data_t ti;
++	mach_msg_type_number_t cnt = TASK_ABSOLUTETIME_INFO_COUNT;
++	if (task_info(t, TASK_ABSOLUTETIME_INFO, (task_info_t)&ti, &cnt) != KERN_SUCCESS) {
++		return PROC_RETURNED;
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ti.total_user + ti.total_system, &ns);
++	struct sweet_top_ent *e = sweet_top_find(proc_getpid(p), p->p_name, true);
++	if (e == NULL) {
++		return PROC_RETURNED;
++	}
++	strlcpy(e->name, p->p_name, sizeof(e->name));
++	e->alive = true;
++	e->delta_ns = ns >= e->prev_ns ? ns - e->prev_ns : ns;
++	e->prev_ns = ns;
++	*sum += e->delta_ns;
++	return PROC_RETURNED;
++}
++
++void
++sweet_top_report(uint32_t window_ms, uint32_t ncpu)
++{
++	uint64_t sum = 0;
++	for (int i = 0; i < SWEET_TOP_MAX; i++) {
++		sweet_top[i].delta_ns = 0;
++		sweet_top[i].alive = false;
++	}
++	proc_iterate(PROC_ALLPROCLIST, sweet_top_cb, &sum, NULL, NULL);
++	for (int i = 0; i < SWEET_TOP_MAX; i++) {
++		if (!sweet_top[i].alive) {
++			sweet_top[i].pid = 0;   /* gone: free the slot */
++		}
++	}
++	uint32_t pct10 = (uint32_t)(sum / ((uint64_t)window_ms * ncpu * 1000 + 1));
++	printf("SWEET TOP: %u ms window, user+system of all processes %llu ms = %u.%u%% of %u CPUs; execs %u (denied %u)\n",
++	    window_ms, sum / 1000000, pct10 / 10, pct10 % 10, ncpu, sweet_exec_total, sweet_exec_denied);
++	for (int k = 0; k < 8; k++) {
++		int best = -1;
++		for (int i = 0; i < SWEET_TOP_MAX; i++) {
++			if (sweet_top[i].pid && sweet_top[i].delta_ns > 1000000 &&
++			    (best < 0 || sweet_top[i].delta_ns > sweet_top[best].delta_ns)) {
++				best = i;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		printf("SWEET TOP:  %-16s pid %d  %llu ms  (%llu%% of one CPU), execs since last %u\n", sweet_top[best].name,
++		    sweet_top[best].pid, sweet_top[best].delta_ns / 1000000, sweet_top[best].delta_ns / 10000 / window_ms,
++		    sweet_top[best].execs);
++		sweet_top[best].delta_ns = 0;
++	}
++	for (int i = 0; i < SWEET_TOP_MAX; i++) {
++		sweet_top[i].execs = 0;
++	}
++}
++#endif
++
+ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL__(mach_port_t task_access_port, int32_t new_pid);
+ 
+ #include <kern/thread.h>
+@@ -7528,6 +7662,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			/* SWEET runs every iOS binary this way: one short line per exec. */
+ 			printf("exec %s\n", p->p_name);
++			if (sweet_exec_note(p)) {
++				error = EPERM;
++				goto done;
++			}
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+diff --git i/iokit/Kernel/arm/SweetFramebuffer.cpp w/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 67e27a8..54d3a8b 100644
+--- i/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ w/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -399,6 +399,8 @@ AppleCLCD::start(IOService *provider)
+  * aims the next tick at the start of the panel's next frame (sweetfb_vsynclock=0: free-running).
+  * The 5 s status reports how many panel frames passed between ticks (ideal: always 1).
+  */
++extern "C" void sweet_top_report(uint32_t window_ms, uint32_t ncpu);
++
+ static uint32_t
+ sweet_next_vsync_us(AppleCLCD *fb)
+ {
+@@ -509,6 +511,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		IOLog("SWEET FB: 5 s: panel frames per tick 0:%u 1:%u 2:%u 3+:%u, mean line at tick %lld of %u, lock %u\n",
+ 		    fb->fFrameDelta[0], fb->fFrameDelta[1], fb->fFrameDelta[2], fb->fFrameDelta[3],
+ 		    fb->fLineN ? fb->fLineSum / fb->fLineN : 0, fb->fPanelLines, fb->fVsyncLock);
++		sweet_top_report(5000, 4);
+ 		bzero(fb->fFrameDelta, sizeof(fb->fFrameDelta));
+ 		fb->fLineSum = 0;
+ 		fb->fLineN = 0;

@@ -1,0 +1,18 @@
+diff --git c/osfmk/arm64/sweet_stall.c i/osfmk/arm64/sweet_stall.c
+--- c/osfmk/arm64/sweet_stall.c	2026-11-11 21:33:42.739644687 +0300
++++ i/osfmk/arm64/sweet_stall.c	2026-11-11 21:33:42.739686216 +0300
+@@ -219,8 +219,13 @@
+ 	/* sweetlogfreeze=N: this snapshot (N s after boot) is the last one; the log stays as it was until the next boot */
+ 	uint32_t freeze_s = 0;
+ 	PE_parse_boot_argn("sweetlogfreeze", &freeze_s, sizeof(freeze_s));
++	/* counted from the first snapshot (kernel start), not from power-on: the time spent in lk2nd does not count */
++	static uint64_t t0;
++	if (t0 == 0) {
++		t0 = mach_absolute_time();
++	}
+ 	uint64_t up_ns;
+-	absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &up_ns);
+ 	bool last = freeze_s && up_ns >= (uint64_t)freeze_s * NSEC_PER_SEC;
+ 	s_region_take();
+ 	if (!s_fired) {

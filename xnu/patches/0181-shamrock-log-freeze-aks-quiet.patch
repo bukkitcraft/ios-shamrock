@@ -1,0 +1,78 @@
+diff --git i/iokit/Kernel/arm/SweetKeyStore.cpp w/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..6b5544e 100644
+--- i/iokit/Kernel/arm/SweetKeyStore.cpp
++++ w/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -232,10 +232,14 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+ 
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	/* SpringBoard calls sel 17 ~150 times a second: the first 4 of each selector are logged, the rest only fill the log */
++	static uint32_t seen[64];
++	if (seen[selector & 63]++ < 4) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* SWEET */
+diff --git i/osfmk/arm64/sweet_stall.c w/osfmk/arm64/sweet_stall.c
+index 9af87d1..9bc118a 100644
+--- i/osfmk/arm64/sweet_stall.c
++++ w/osfmk/arm64/sweet_stall.c
+@@ -151,6 +151,7 @@ stall_user_stacks(void)
+  */
+ static volatile int s_region_busy;
+ static volatile bool s_fired;
++static volatile bool s_live_frozen;
+ 
+ static void
+ s_region_take(void)
+@@ -206,7 +207,7 @@ static void
+ sweet_live_fire(thread_call_param_t p0, thread_call_param_t p1)
+ {
+ #pragma unused(p0, p1)
+-	if (s_fired) {
++	if (s_fired || s_live_frozen) {
+ 		return;
+ 	}
+ 	if (!s_live_va) {
+@@ -215,6 +216,12 @@ sweet_live_fire(thread_call_param_t p0, thread_call_param_t p1)
+ 			return;
+ 		}
+ 	}
++	/* sweetlogfreeze=N: this snapshot (N s after boot) is the last one; the log stays as it was until the next boot */
++	uint32_t freeze_s = 0;
++	PE_parse_boot_argn("sweetlogfreeze", &freeze_s, sizeof(freeze_s));
++	uint64_t up_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
++	bool last = freeze_s && up_ns >= (uint64_t)freeze_s * NSEC_PER_SEC;
+ 	s_region_take();
+ 	if (!s_fired) {
+ 		sbuf = (char *)s_live_va;
+@@ -226,6 +233,11 @@ sweet_live_fire(thread_call_param_t p0, thread_call_param_t p1)
+ 		s_finish();
+ 	}
+ 	s_region_give();
++	if (last) {
++		s_live_frozen = true;
++		printf("SWEET LOG: frozen after %u s\n", freeze_s);
++		return;
++	}
+ 	uint64_t deadline;
+ 	nanoseconds_to_deadline(3ULL * NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(s_live_call, deadline);
+@@ -236,7 +248,7 @@ void sweet_live_snapshot(void);
+ void
+ sweet_live_snapshot(void)
+ {
+-	if (s_fired) {
++	if (s_fired || s_live_frozen) {
+ 		return;
+ 	}
+ 	if (!s_live_va) {

@@ -1,0 +1,38 @@
+diff --git i/bsd/dev/sweet_sample.c w/bsd/dev/sweet_sample.c
+index b40eccd..eb456f7 100644
+--- i/bsd/dev/sweet_sample.c
++++ w/bsd/dev/sweet_sample.c
+@@ -70,11 +70,15 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
++	/* sweetsample_start: seconds after boot of the first sample (90); sweetsample_ds: tenths of a second between samples (1200) */
++	uint32_t start_s = 90, every_ds = 1200;
++	PE_parse_boot_argn("sweetsample_start", &start_s, sizeof(start_s));
++	PE_parse_boot_argn("sweetsample_ds", &every_ds, sizeof(every_ds));
++	(void)tsleep(&chan, PZERO, "sweetsmp", (int)(start_s * hz));
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", (int)(every_ds * hz / 10));
+ 	}
+ }
+ 
+diff --git i/osfmk/kern/exception.c w/osfmk/kern/exception.c
+index a20a764..814b4f5 100644
+--- i/osfmk/kern/exception.c
++++ w/osfmk/kern/exception.c
+@@ -1022,7 +1022,10 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 			continue;
+ 		}
+ 		fp = get_saved_state_fp(ss);
+-		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		time_value_t tu, ts;
++		thread_read_times(thread, &tu, &ts, NULL);
++		n = snprintf(line, sizeof(line), "SMP %s t%d cpu %u ms pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		    (uint32_t)((tu.seconds + ts.seconds) * 1000 + (tu.microseconds + ts.microseconds) / 1000),
+ 		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+ 		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+ 			uint64_t frame[2];
